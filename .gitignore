@@ -1,0 +1,15 @@
+# Build output
+/target/
+
+# Local Rust toolchain and cargo registry used for cross-compiling
+/.cargo-home/
+/.rustup/
+
+# Built binaries
+*.exe
+*.pdb
+
+# Editor/OS noise
+*.swp
+*~
+Thumbs.db
