@@ -35,7 +35,8 @@ fn scale(v: i32, dpi: u32) -> i32 {
     (v * dpi as i32 + 48) / 96
 }
 
-const TIMER_ID: usize = 1;
+const TIMER_CURSOR: usize = 1; // taskbar-reveal check, every 500 ms
+const TIMER_MINUTE: usize = 2; // clock text / pixel shift, once per minute
 const WM_TRAY: u32 = WM_APP + 1;
 const ID_SHOW_DATE: usize = 101;
 const ID_HOUR24: usize = 102;
@@ -213,7 +214,6 @@ struct App {
     ctl: HWND,
     tray_icon: HICON,
     taskbar_created: u32,
-    tick: u32,
 }
 
 thread_local! {
@@ -269,29 +269,65 @@ fn enum_monitors() -> Vec<MonInfo> {
 // ---------------------------------------------------------------- keep on top
 
 const WM_REASSERT_TOP: u32 = WM_APP + 2;
+const WM_APPBAR: u32 = WM_APP + 3;
 
-/// Put every visible clock back at the top of the topmost band without activating it.
+/// Set while a re-assert request is queued, so bursts of events cost one message.
+static REASSERT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn request_reassert() {
+    let ctl = ctl_hwnd();
+    if !ctl.is_null() && !REASSERT_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        unsafe { PostMessageW(ctl, WM_REASSERT_TOP, 0, 0) };
+    }
+}
+
+/// True if hwnd is above other in the desktop Z-order.
+fn is_above(hwnd: HWND, other: HWND) -> bool {
+    unsafe {
+        let mut h = GetWindow(hwnd, GW_HWNDPREV);
+        let mut guard = 0;
+        while !h.is_null() && guard < 4096 {
+            if h == other {
+                return false;
+            }
+            h = GetWindow(h, GW_HWNDPREV);
+            guard += 1;
+        }
+    }
+    true
+}
+
+/// Put visible clocks back on top, but only those the foreground window actually covers
+/// in Z-order. Never activates anything.
 fn reassert_topmost() {
+    REASSERT_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    let fg = unsafe { GetForegroundWindow() };
     with_app(|a| {
         for c in &a.clocks {
-            if c.visible {
-                unsafe {
-                    SetWindowPos(
-                        c.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
+            if !c.visible || c.hwnd == fg {
+                continue;
+            }
+            unsafe {
+                let shown = IsWindowVisible(c.hwnd) != 0;
+                let topmost = GetWindowLongPtrW(c.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+                if shown && topmost && (fg.is_null() || is_above(c.hwnd, fg)) {
+                    continue;
                 }
+                let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+                if !shown {
+                    flags |= SWP_SHOWWINDOW;
+                }
+                SetWindowPos(c.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
             }
         }
     });
 }
 
-/// Foreground changes (e.g. a fullscreen game/video taking focus) and moves/resizes of
-/// the foreground window can put another topmost window above the clocks. Ask the
-/// controller to re-assert; the work happens in its window procedure, not in the hook.
+/// Foreground changes, the end of a window move/size, and restoring a minimized window
+/// can leave another topmost window above the clocks. Queue one re-assert.
 unsafe extern "system" fn winevent_proc(
     _hook: HWINEVENTHOOK,
-    event: u32,
+    _event: u32,
     hwnd: HWND,
     id_object: i32,
     id_child: i32,
@@ -301,13 +337,19 @@ unsafe extern "system" fn winevent_proc(
     if hwnd.is_null() || id_object != OBJID_WINDOW || id_child != 0 {
         return;
     }
-    if event == EVENT_OBJECT_LOCATIONCHANGE && hwnd != GetForegroundWindow() {
-        return;
-    }
-    let ctl = ctl_hwnd();
-    if !ctl.is_null() {
-        PostMessageW(ctl, WM_REASSERT_TOP, 0, 0);
-    }
+    request_reassert();
+}
+
+/// Milliseconds from now until just after the next minute boundary.
+fn ms_to_next_minute() -> u32 {
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut st) };
+    let into = st.wSecond as u32 * 1000 + st.wMilliseconds as u32;
+    (60_000 - into.min(59_999)) + 50
+}
+
+fn arm_minute_timer(ctl: HWND) {
+    unsafe { SetTimer(ctl, TIMER_MINUTE, ms_to_next_minute(), None) };
 }
 
 // ---------------------------------------------------------------- rendering
@@ -556,9 +598,6 @@ impl App {
         let mut cur = POINT { x: 0, y: 0 };
         let have_cursor = unsafe { GetCursorPos(&mut cur) } != 0;
 
-        self.tick = self.tick.wrapping_add(1);
-        let reassert = self.tick % 4 == 0; // every ~2 s
-
         for c in self.clocks.iter_mut() {
             // Cursor in bottom ~52 scaled px of this monitor => taskbar being revealed.
             let zone = scale(52, c.dpi);
@@ -611,13 +650,6 @@ impl App {
                     );
                 }
                 c.visible = true;
-            } else if reassert {
-                unsafe {
-                    SetWindowPos(
-                        c.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                }
             }
         }
     }
@@ -772,8 +804,18 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         with_app(|a| add_tray(a));
         return 0;
     }
+    if msg == WM_APPBAR && msg != 0 {
+        // Appbar callback: wParam is the notification; lParam TRUE = fullscreen app opened.
+        if wp as u32 == ABN_FULLSCREENAPP {
+            request_reassert();
+        }
+        return 0;
+    }
     match msg {
         WM_TIMER => {
+            if wp == TIMER_MINUTE {
+                arm_minute_timer(hwnd);
+            }
             with_app(|a| a.update());
             0
         }
@@ -897,7 +939,6 @@ fn main() {
             ctl,
             tray_icon: make_tray_icon(),
             taskbar_created,
-            tick: 0,
         })
     });
 
@@ -906,22 +947,27 @@ fn main() {
         a.rebuild_clocks();
         a.update();
     });
-    unsafe { SetTimer(ctl, TIMER_ID, 500, None) };
+    // Cursor poll for the taskbar-reveal hide, plus a minute-aligned text update.
+    unsafe { SetTimer(ctl, TIMER_CURSOR, 500, None) };
+    arm_minute_timer(ctl);
 
     // Out-of-context hooks: callbacks are delivered on this thread through the message loop.
     let hook_flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-    let fg_hook = unsafe {
-        SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(),
-            Some(winevent_proc), 0, 0, hook_flags,
-        )
-    };
-    let loc_hook = unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, null_mut(),
-            Some(winevent_proc), 0, 0, hook_flags,
-        )
-    };
+    let mut hooks: Vec<HWINEVENTHOOK> = Vec::new();
+    for ev in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZEEND] {
+        let h = unsafe { SetWinEventHook(ev, ev, null_mut(), Some(winevent_proc), 0, 0, hook_flags) };
+        if !h.is_null() {
+            hooks.push(h);
+        }
+    }
+
+    // Register as an appbar (without reserving any screen edge) to receive
+    // ABN_FULLSCREENAPP when a fullscreen app opens or closes.
+    let mut abd: APPBARDATA = unsafe { std::mem::zeroed() };
+    abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+    abd.hWnd = ctl;
+    abd.uCallbackMessage = WM_APPBAR;
+    let appbar_ok = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) } != 0;
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     unsafe {
@@ -929,11 +975,11 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if !fg_hook.is_null() {
-            UnhookWinEvent(fg_hook);
+        for h in hooks {
+            UnhookWinEvent(h);
         }
-        if !loc_hook.is_null() {
-            UnhookWinEvent(loc_hook);
+        if appbar_ok {
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
         }
         GdiplusShutdown(token);
     }
