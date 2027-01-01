@@ -2,9 +2,9 @@
 #![allow(non_snake_case, non_upper_case_globals)]
 
 //! CornerClock - per-monitor bottom-right clock overlay for Windows 11.
-//! Keeps the clock visible over maximized windows (which keep WS_CAPTION) and
-//! hides it only on a monitor covered by a real borderless/exclusive fullscreen
-//! video or game.
+//! Stays visible over maximized windows and over borderless/windowed fullscreen
+//! apps and video by re-asserting its topmost z-order. (Exclusive-fullscreen
+//! Direct3D games bypass desktop composition and cannot be overlaid.)
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -12,7 +12,6 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
@@ -23,6 +22,7 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 // ---------------------------------------------------------------- helpers
@@ -220,6 +220,13 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+/// Controller window, readable from the WinEvent hook without borrowing APP.
+static CTL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn ctl_hwnd() -> HWND {
+    CTL.load(std::sync::atomic::Ordering::Relaxed) as HWND
+}
+
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| {
         let mut b = a.borrow_mut();
@@ -259,197 +266,48 @@ fn enum_monitors() -> Vec<MonInfo> {
     list
 }
 
-// ---------------------------------------------------------------- fullscreen detection
+// ---------------------------------------------------------------- keep on top
 
-struct SeenWin {
-    rect: RECT,
-    pid: u32,
-    /// Borderless (no WS_CAPTION) window: a fullscreen candidate unless ignored.
-    borderless: bool,
-    /// Opaque enough to hide whatever is underneath it.
-    opaque: bool,
-}
+const WM_REASSERT_TOP: u32 = WM_APP + 2;
 
-struct FsScan {
-    pid: u32,
-    wins: Vec<SeenWin>,
-}
-
-fn class_name(hwnd: HWND) -> String {
-    let mut buf = [0u16; 256];
-    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-}
-
-fn is_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked: u32 = 0;
-    let hr = unsafe {
-        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as *mut c_void, 4)
-    };
-    hr == 0 && cloaked != 0
-}
-
-fn frame_bounds(hwnd: HWND) -> RECT {
-    let mut r: RECT = unsafe { std::mem::zeroed() };
-    let hr = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-            &mut r as *mut RECT as *mut c_void,
-            std::mem::size_of::<RECT>() as u32,
-        )
-    };
-    if hr != 0 || r.right <= r.left || r.bottom <= r.top {
-        unsafe { GetWindowRect(hwnd, &mut r) };
-    }
-    r
-}
-
-fn process_basename(pid: u32) -> String {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return String::new();
-        }
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
-        CloseHandle(h);
-        if ok == 0 {
-            return String::new();
-        }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        full.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase()
-    }
-}
-
-fn is_ignored_pid(pid: u32, ignore: &[String], cache: &mut Vec<(u32, String)>) -> bool {
-    if ignore.is_empty() {
-        return false;
-    }
-    let name = if let Some((_, n)) = cache.iter().find(|(p, _)| *p == pid) {
-        n.clone()
-    } else {
-        let n = process_basename(pid);
-        cache.push((pid, n.clone()));
-        n
-    };
-    !name.is_empty() && ignore.iter().any(|e| *e == name)
-}
-
-fn is_opaque(hwnd: HWND, ex: u32) -> bool {
-    if ex & WS_EX_TRANSPARENT != 0 {
-        return false;
-    }
-    if ex & WS_EX_LAYERED != 0 {
-        let mut alpha: u8 = 255;
-        let mut flags: LAYERED_WINDOW_ATTRIBUTES_FLAGS = 0;
-        let ok = unsafe { GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, &mut flags) };
-        if ok != 0 && flags & LWA_ALPHA != 0 && alpha < 250 {
-            return false;
-        }
-    }
-    true
-}
-
-unsafe extern "system" fn win_enum(hwnd: HWND, data: LPARAM) -> BOOL {
-    let scan = &mut *(data as *mut FsScan);
-    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
-        return 1;
-    }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    if pid == scan.pid {
-        return 1;
-    }
-    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-    if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 {
-        return 1;
-    }
-    let cls = class_name(hwnd);
-    let skip = matches!(
-        cls.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    ) || cls.to_ascii_lowercase().starts_with("topbar");
-    if skip {
-        return 1;
-    }
-    if is_cloaked(hwnd) {
-        return 1;
-    }
-    let r = frame_bounds(hwnd);
-    if r.right - r.left <= 0 || r.bottom - r.top <= 0 {
-        return 1;
-    }
-    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-    // Normal (incl. maximized) windows keep WS_CAPTION; real fullscreen strips it.
-    let borderless = style & WS_CAPTION != WS_CAPTION;
-    scan.wins.push(SeenWin { rect: r, pid, borderless, opaque: is_opaque(hwnd, ex) });
-    1
-}
-
-fn covers(w: &RECT, m: &RECT) -> bool {
-    const T: i32 = 2;
-    w.left <= m.left + T && w.top <= m.top + T && w.right >= m.right - T && w.bottom >= m.bottom - T
-}
-
-fn contains_pt(w: &RECT, x: i32, y: i32) -> bool {
-    x >= w.left && x < w.right && y >= w.top && y < w.bottom
-}
-
-/// EnumWindows walks top-level windows top-to-bottom in Z-order, so the first
-/// opaque window that covers a monitor (or its bottom-right clock corner)
-/// decides: borderless => fullscreen (hide), anything else => not fullscreen.
-/// Windows buried underneath that one are never considered for that monitor.
-fn scan_fullscreen(monitors: &[MonInfo], ignore: &[String]) -> Vec<bool> {
-    let mut scan = FsScan { pid: unsafe { GetCurrentProcessId() }, wins: Vec::new() };
-    unsafe { EnumWindows(Some(win_enum), &mut scan as *mut _ as LPARAM) };
-    let mut cache: Vec<(u32, String)> = Vec::new();
-
-    let mut fs: Vec<bool> = monitors
-        .iter()
-        .map(|m| {
-            let corner_x = m.rc.right - 1 - scale(16, m.dpi);
-            let corner_y = m.rc.bottom - 1 - scale(16, m.dpi);
-            for w in &scan.wins {
-                let full = covers(&w.rect, &m.rc);
-                let ignored = is_ignored_pid(w.pid, ignore, &mut cache);
-                if w.borderless && !ignored {
-                    if full {
-                        return true;
-                    }
-                    // Borderless but not covering the monitor: not fullscreen.
-                    if w.opaque && contains_pt(&w.rect, corner_x, corner_y) {
-                        return false;
-                    }
-                    continue;
-                }
-                // Normal captioned window, or an ignored app such as Bambu Studio.
-                if w.opaque && (full || contains_pt(&w.rect, corner_x, corner_y)) {
-                    return false;
-                }
-            }
-            false
-        })
-        .collect();
-
-    // Exclusive D3D fullscreen: hide on the monitor holding the foreground window,
-    // unless that window belongs to an ignored executable.
-    let mut quns: QUERY_USER_NOTIFICATION_STATE = 0;
-    if unsafe { SHQueryUserNotificationState(&mut quns) } == 0 && quns == QUNS_RUNNING_D3D_FULL_SCREEN {
-        let fg = unsafe { GetForegroundWindow() };
-        if !fg.is_null() {
-            let mut pid = 0u32;
-            unsafe { GetWindowThreadProcessId(fg, &mut pid) };
-            if !is_ignored_pid(pid, ignore, &mut cache) {
-                let hm = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
-                if let Some(i) = monitors.iter().position(|m| m.monitor == hm) {
-                    fs[i] = true;
+/// Put every visible clock back at the top of the topmost band without activating it.
+fn reassert_topmost() {
+    with_app(|a| {
+        for c in &a.clocks {
+            if c.visible {
+                unsafe {
+                    SetWindowPos(
+                        c.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
                 }
             }
         }
+    });
+}
+
+/// Foreground changes (e.g. a fullscreen game/video taking focus) and moves/resizes of
+/// the foreground window can put another topmost window above the clocks. Ask the
+/// controller to re-assert; the work happens in its window procedure, not in the hook.
+unsafe extern "system" fn winevent_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if hwnd.is_null() || id_object != OBJID_WINDOW || id_child != 0 {
+        return;
     }
-    fs
+    if event == EVENT_OBJECT_LOCATIONCHANGE && hwnd != GetForegroundWindow() {
+        return;
+    }
+    let ctl = ctl_hwnd();
+    if !ctl.is_null() {
+        PostMessageW(ctl, WM_REASSERT_TOP, 0, 0);
+    }
 }
 
 // ---------------------------------------------------------------- rendering
@@ -694,12 +552,6 @@ impl App {
         let text = time_text(&self.cfg, &st);
         let (sx, sy) = shift_offset(&self.cfg, &st);
 
-        let mons: Vec<MonInfo> = self
-            .clocks
-            .iter()
-            .map(|c| MonInfo { monitor: c.monitor, rc: c.rc, dpi: c.dpi })
-            .collect();
-        let fs = scan_fullscreen(&mons, &self.cfg.ignore_exes);
 
         let mut cur = POINT { x: 0, y: 0 };
         let have_cursor = unsafe { GetCursorPos(&mut cur) } != 0;
@@ -707,7 +559,7 @@ impl App {
         self.tick = self.tick.wrapping_add(1);
         let reassert = self.tick % 4 == 0; // every ~2 s
 
-        for (i, c) in self.clocks.iter_mut().enumerate() {
+        for c in self.clocks.iter_mut() {
             // Cursor in bottom ~52 scaled px of this monitor => taskbar being revealed.
             let zone = scale(52, c.dpi);
             let cursor_bottom = have_cursor
@@ -715,7 +567,8 @@ impl App {
                 && cur.x < c.rc.right
                 && cur.y >= c.rc.bottom - zone
                 && cur.y <= c.rc.bottom + 1;
-            let show = !self.hide_temp && !fs[i] && !cursor_bottom;
+            // Fullscreen apps no longer hide the clock; it is kept above them instead.
+            let show = !self.hide_temp && !cursor_bottom;
 
             if !show {
                 if c.visible {
@@ -754,7 +607,7 @@ impl App {
                     ShowWindow(c.hwnd, SW_SHOWNOACTIVATE);
                     SetWindowPos(
                         c.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                 }
                 c.visible = true;
@@ -762,7 +615,7 @@ impl App {
                 unsafe {
                     SetWindowPos(
                         c.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                 }
             }
@@ -924,6 +777,10 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with_app(|a| a.update());
             0
         }
+        WM_REASSERT_TOP => {
+            reassert_topmost();
+            0
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             with_app(|a| {
                 a.rebuild_clocks();
@@ -1030,6 +887,7 @@ fn main() {
         )
     };
 
+    CTL.store(ctl as isize, std::sync::atomic::Ordering::Relaxed);
     let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
     APP.with(|a| {
         *a.borrow_mut() = Some(App {
@@ -1050,11 +908,32 @@ fn main() {
     });
     unsafe { SetTimer(ctl, TIMER_ID, 500, None) };
 
+    // Out-of-context hooks: callbacks are delivered on this thread through the message loop.
+    let hook_flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    let fg_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(),
+            Some(winevent_proc), 0, 0, hook_flags,
+        )
+    };
+    let loc_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, null_mut(),
+            Some(winevent_proc), 0, 0, hook_flags,
+        )
+    };
+
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     unsafe {
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if !fg_hook.is_null() {
+            UnhookWinEvent(fg_hook);
+        }
+        if !loc_hook.is_null() {
+            UnhookWinEvent(loc_hook);
         }
         GdiplusShutdown(token);
     }
