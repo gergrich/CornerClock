@@ -137,7 +137,7 @@ fn save_config(cfg: &Config) {
             cfg.show_date as u8,
             cfg.hour24 as u8,
             cfg.pixel_shift as u8,
-            cfg.ignore_exes.join(",")
+            cfg.ignore_exes.join(","),
         );
         let _ = std::fs::write(format!("{}\\config.ini", dir), text);
     }
@@ -199,6 +199,8 @@ struct Clock {
     monitor: HMONITOR,
     rc: RECT,
     dpi: u32,
+    /// Per-monitor drift path (grid cells), built once when the clock is created.
+    tour: Vec<(u8, u8)>,
     visible: bool,
     last_key: String,
     w: i32,
@@ -236,7 +238,7 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 // ---------------------------------------------------------------- monitors
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MonInfo {
     monitor: HMONITOR,
     rc: RECT,
@@ -426,7 +428,7 @@ fn render_pill(hwnd: HWND, text: &str, dpi: u32, place: &dyn Fn(i32, i32) -> (i3
         GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
         GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
 
-        // Rounded pill background ARGB(150, 18, 18, 20).
+        // Near-opaque pill ARGB(235, 18, 18, 20) so bright content behind it doesn't wash out the text.
         let px = margin_aa as f32 + 0.5;
         let py = margin_aa as f32 + 0.5;
         let pw = pill_w as f32 - 1.0;
@@ -438,12 +440,12 @@ fn render_pill(hwnd: HWND, text: &str, dpi: u32, place: &dyn Fn(i32, i32) -> (i3
         GdipAddPathArc(path, px + pw - d, py, d, d, 270.0, 180.0);
         GdipClosePathFigure(path);
         let mut bg: *mut GpSolidFill = null_mut();
-        GdipCreateSolidFill(0x96121214, &mut bg);
+        GdipCreateSolidFill(0xEB121214, &mut bg);
         GdipFillPath(g, bg as *mut GpBrush, path);
 
-        // Soft off-white text ARGB(220, 235, 235, 235).
+        // Bright text ARGB(255, 250, 250, 250).
         let mut fg: *mut GpSolidFill = null_mut();
-        GdipCreateSolidFill(0xDCEBEBEB, &mut fg);
+        GdipCreateSolidFill(0xFFFFFAFA, &mut fg);
         let tr = RectF { X: px, Y: py, Width: pw, Height: ph };
         GdipDrawString(g, wtext.as_ptr(), -1, font, &tr, fmt, fg as *mut GpBrush);
 
@@ -504,18 +506,118 @@ fn time_text(cfg: &Config, st: &SYSTEMTIME) -> String {
     }
 }
 
-// OLED pixel shift: deterministic subtle offsets, changes every 3 minutes.
-const SHIFT_OFFSETS: [(i32, i32); 9] = [
-    (0, 0), (3, 0), (3, -3), (0, -3), (-3, -3), (-3, 0), (-3, -1), (0, -2), (3, -2),
-];
+// OLED drift: once a minute the pill moves to the next point of a slow path that
+// visits every point of a grid across a ~40 x 24 px box (at 96 DPI, scaled per
+// monitor) exactly once before repeating, so every offset is used equally often.
+// Each monitor gets its own seeded path, so the clocks don't move in lockstep.
+const DRIFT_BOX_W: i32 = 40;
+const DRIFT_BOX_H: i32 = 24;
+const DRIFT_STEP: i32 = 2; // grid spacing in px at 96 DPI
+const DRIFT_GW: usize = (DRIFT_BOX_W / DRIFT_STEP + 1) as usize; // 21 columns
+const DRIFT_GH: usize = (DRIFT_BOX_H / DRIFT_STEP + 1) as usize; // 13 rows
+const DRIFT_N: usize = DRIFT_GW * DRIFT_GH; // 273 points, one full cycle = 4 h 33 min
 
-fn shift_offset(cfg: &Config, st: &SYSTEMTIME) -> (i32, i32) {
-    if !cfg.pixel_shift {
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // splitmix64
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+fn cell_dist(a: (u8, u8), b: (u8, u8)) -> f64 {
+    let dx = a.0 as f64 - b.0 as f64;
+    let dy = a.1 as f64 - b.1 as f64;
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Closed tour through every grid cell with short steps: randomized nearest-neighbour
+/// construction followed by 2-opt improvement.
+fn drift_tour(seed: u64) -> Vec<(u8, u8)> {
+    let mut rng = Rng(seed ^ 0xD1B5_4A32_D192_ED03);
+    let cells: Vec<(u8, u8)> = (0..DRIFT_GH)
+        .flat_map(|y| (0..DRIFT_GW).map(move |x| (x as u8, y as u8)))
+        .collect();
+    let mut left = cells.clone();
+    let start = rng.below(left.len());
+    let mut path = vec![left.swap_remove(start)];
+    while !left.is_empty() {
+        let cur = path[path.len() - 1];
+        let mut order: Vec<usize> = (0..left.len()).collect();
+        order.sort_by(|&i, &j| {
+            cell_dist(cur, left[i])
+                .partial_cmp(&cell_dist(cur, left[j]))
+                .unwrap()
+                .then(i.cmp(&j))
+        });
+        let k = match rng.below(5) {
+            0 => 2,
+            1 => 3,
+            _ => 1,
+        }
+        .min(order.len());
+        path.push(left.swap_remove(order[k - 1]));
+    }
+    let n = path.len();
+    for _ in 0..80 {
+        let mut improved = false;
+        for i in 0..n - 1 {
+            let j_end = if i > 0 { n } else { n - 1 };
+            for j in i + 2..j_end {
+                let a = path[i];
+                let b = path[i + 1];
+                let c = path[j];
+                let e = path[(j + 1) % n];
+                if cell_dist(a, c) + cell_dist(b, e) + 1e-9 < cell_dist(a, b) + cell_dist(c, e) {
+                    path[i + 1..=j].reverse();
+                    improved = true;
+                }
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    path
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Minute counter that keeps increasing across midnight.
+fn minute_counter(st: &SYSTEMTIME) -> i64 {
+    days_from_civil(st.wYear as i64, st.wMonth as i64, st.wDay as i64) * 1440
+        + st.wHour as i64 * 60
+        + st.wMinute as i64
+}
+
+/// Offset for this clock at this minute: zero or negative (up/left only).
+fn drift_offset(c: &Clock, cfg: &Config, minute: i64) -> (i32, i32) {
+    if !cfg.pixel_shift || c.tour.is_empty() {
         return (0, 0);
     }
-    let minutes = st.wHour as u32 * 60 + st.wMinute as u32;
-    let slot = (minutes / 3) as usize % SHIFT_OFFSETS.len();
-    SHIFT_OFFSETS[slot]
+    let idx = minute.rem_euclid(DRIFT_N as i64) as usize;
+    let (gx, gy) = c.tour[idx];
+    let bx = scale(DRIFT_BOX_W, c.dpi);
+    let by = scale(DRIFT_BOX_H, c.dpi);
+    let sx = -((gx as i32 * bx + (DRIFT_GW as i32 - 1) / 2) / (DRIFT_GW as i32 - 1));
+    let sy = -((gy as i32 * by + (DRIFT_GH as i32 - 1) / 2) / (DRIFT_GH as i32 - 1));
+    (sx, sy)
 }
 
 // ---------------------------------------------------------------- clock windows
@@ -563,11 +665,14 @@ fn create_clock(mi: &MonInfo) -> Clock {
             null(),
         )
     };
+    // Seed from the monitor's desktop position so each screen follows its own path.
+    let seed = ((mi.rc.left as u32 as u64) << 32) ^ (mi.rc.top as u32 as u64).wrapping_mul(0x9E37_79B1) ^ 0x5DEE_CE66;
     Clock {
         hwnd,
         monitor: mi.monitor,
         rc: mi.rc,
         dpi: mi.dpi,
+        tour: drift_tour(seed),
         visible: false,
         last_key: String::new(),
         w: 0,
@@ -592,7 +697,7 @@ impl App {
         let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
         unsafe { GetLocalTime(&mut st) };
         let text = time_text(&self.cfg, &st);
-        let (sx, sy) = shift_offset(&self.cfg, &st);
+        let minute = minute_counter(&st);
 
 
         let mut cur = POINT { x: 0, y: 0 };
@@ -617,7 +722,8 @@ impl App {
                 continue;
             }
 
-            // Shifts are kept upward/leftward so the pill never leaves the monitor.
+            // Offsets are zero or negative, so the pill only moves up/left and never leaves the monitor.
+            let (sx, sy) = drift_offset(c, &self.cfg, minute);
             let margin = scale(8, c.dpi);
             let key = format!("{}|{}|{}|{}", text, c.dpi, sx, sy);
             if key != c.last_key || c.w == 0 {
